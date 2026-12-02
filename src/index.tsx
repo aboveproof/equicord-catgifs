@@ -24,6 +24,8 @@ import managedStyle from "./styles.css?managed";
 import { downloadWebMedia } from "./web";
 
 const CATGIFS_VIEW = "catgifs";
+const SHARE_PAGE_HOST_RE = /^(?:www\.)?(?:klipy|tenor|giphy)\.com$/i;
+const PICKER_URL_KEYS = ["gif_src", "gifSrc", "src", "itemSrc", "itemHref", "url", "href", "link"] as const;
 const Native = VencordNative?.pluginHelpers?.CatGIFs as PluginNative<typeof import("./native")> | undefined;
 const logger = new Logger("CatGIFs");
 const activeUploads = new Set<string>();
@@ -61,35 +63,31 @@ interface ContextMessage {
 
 interface MessageContextProps {
     favoriteableType?: string;
+    gif_src?: unknown;
+    gifSrc?: unknown;
     src?: unknown;
     url?: unknown;
     href?: unknown;
+    link?: unknown;
     itemSrc?: unknown;
     itemHref?: unknown;
+    gif?: Record<string, unknown>;
+    item?: Record<string, unknown>;
     mediaItem?: { url?: unknown; proxyUrl?: unknown; contentType?: unknown };
     attachment?: ContextMediaAttachment;
     message?: ContextMessage;
 }
 
-interface ImageContextProps {
-    src?: unknown;
-    url?: unknown;
-    href?: unknown;
-    itemSrc?: unknown;
-    itemHref?: unknown;
-}
-
-interface GifPickerContextProps {
-    src?: unknown;
-    url?: unknown;
-    link?: unknown;
-    itemSrc?: unknown;
-    itemHref?: unknown;
-    gif?: { src?: unknown; url?: unknown };
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null;
+}
+
+function isSharePageUrl(resolvedUrl: string): boolean {
+    try {
+        return SHARE_PAGE_HOST_RE.test(new URL(resolvedUrl).hostname);
+    } catch {
+        return false;
+    }
 }
 
 function notifyUpload(message: string, type: "success" | "failure" | "info") {
@@ -194,13 +192,30 @@ function buildUploadMenuItem(source: string) {
     );
 }
 
+// Prefer direct CDN media URLs over provider share pages (tenor.com/view/..., giphy.com/gifs/...),
+// falling back to share pages only when no direct media URL is present.
 function firstUploadableUrl(candidates: readonly unknown[]): string | null {
+    let sharePageFallback: string | null = null;
     for (const candidate of candidates) {
         if (typeof candidate !== "string" || !isUploadableMediaUrl(candidate)) continue;
         const resolved = resolveGifSourceUrl(candidate);
-        if (resolved) return resolved;
+        if (!resolved) continue;
+        if (!isSharePageUrl(resolved)) return resolved;
+        sharePageFallback ??= resolved;
     }
-    return null;
+    return sharePageFallback;
+}
+
+function extractPickerCandidates(props: unknown): unknown[] {
+    if (!isRecord(props)) return [];
+    const containers = [props, props.gif, props.item].filter(isRecord);
+    const candidates: unknown[] = [];
+    for (const container of containers) {
+        for (const key of PICKER_URL_KEYS) {
+            if (key in container) candidates.push(container[key]);
+        }
+    }
+    return candidates;
 }
 
 function resolveAttachmentUrl(attachment: ContextMediaAttachment | undefined): string | null {
@@ -226,11 +241,11 @@ function extractMessageMediaUrl(props: MessageContextProps | undefined): string 
         if (mediaUrl) {
             if (typeof props.mediaItem.contentType === "string" && props.mediaItem.contentType.startsWith("image/")) {
                 const resolved = resolveGifSourceUrl(mediaUrl);
-                if (resolved) return resolved;
+                if (resolved && !isSharePageUrl(resolved)) return resolved;
             }
             if (isUploadableMediaUrl(mediaUrl)) {
                 const resolved = resolveGifSourceUrl(mediaUrl);
-                if (resolved) return resolved;
+                if (resolved && !isSharePageUrl(resolved)) return resolved;
             }
         }
     }
@@ -238,56 +253,56 @@ function extractMessageMediaUrl(props: MessageContextProps | undefined): string 
     const directAttachment = resolveAttachmentUrl(props.attachment);
     if (directAttachment) return directAttachment;
 
-    const directItem = firstUploadableUrl([props.itemSrc, props.itemHref, props.src, props.url, props.href]);
-    if (directItem) return directItem;
+    const directItem = firstUploadableUrl(extractPickerCandidates(props));
+    if (directItem && !isSharePageUrl(directItem)) return directItem;
 
     const msg = props.message?.messageSnapshots?.[0]?.message ?? props.message;
-    if (!msg) return null;
-
-    if (msg.attachments) {
-        for (const attachment of msg.attachments) {
-            const url = resolveAttachmentUrl(attachment);
-            if (url) return url;
+    if (msg) {
+        if (msg.attachments && msg.attachments.length > 0) {
+            const preferred = msg.attachments.find(a =>
+                a.content_type?.includes("gif") || /\.gif(?:[?#]|$)/i.test(a.url ?? "") || /\.gif(?:[?#]|$)/i.test(a.proxy_url ?? "")
+            );
+            if (preferred) {
+                const preferredUrl = resolveAttachmentUrl(preferred);
+                if (preferredUrl) return preferredUrl;
+            }
+            for (const attachment of msg.attachments) {
+                const url = resolveAttachmentUrl(attachment);
+                if (url) return url;
+            }
         }
+
+        if (msg.embeds) {
+            for (const embed of msg.embeds) {
+                const embedUrl = firstUploadableUrl([
+                    embed.image?.proxyURL,
+                    embed.image?.url,
+                    embed.video?.proxyURL,
+                    embed.video?.url,
+                    embed.thumbnail?.proxyURL,
+                    embed.thumbnail?.url,
+                    embed.url
+                ]);
+                if (embedUrl) return embedUrl;
+            }
+        }
+
+        const textGif = findGifUrlInText(msg.content);
+        if (textGif) return textGif;
     }
 
-    if (msg.embeds) {
-        for (const embed of msg.embeds) {
-            const embedUrl = firstUploadableUrl([
-                embed.video?.url,
-                embed.video?.proxyURL,
-                embed.image?.url,
-                embed.image?.proxyURL,
-                embed.thumbnail?.url,
-                embed.thumbnail?.proxyURL,
-                embed.url
-            ]);
-            if (embedUrl) return embedUrl;
-        }
-    }
-
-    return findGifUrlInText(msg.content);
+    return directItem;
 }
 
-const gifPickerContextMenu: NavContextMenuPatchCallback = (children, props: GifPickerContextProps | undefined) => {
-    if (!props) return;
+const gifPickerContextMenu: NavContextMenuPatchCallback = (children, props: unknown) => {
     if (children.some(child => child?.props?.id === "catgifs-upload-gif")) return;
-    const source = firstUploadableUrl([
-        props.src,
-        props.gif?.src,
-        props.itemSrc,
-        props.url,
-        props.link,
-        props.gif?.url,
-        props.itemHref
-    ]);
+    const source = firstUploadableUrl(extractPickerCandidates(props));
     if (!source) return;
     children.push(buildUploadMenuItem(source));
 };
 
-const imageContextMenu: NavContextMenuPatchCallback = (children, props: ImageContextProps | undefined) => {
-    if (!props) return;
-    const source = firstUploadableUrl([props.src, props.url, props.href, props.itemSrc, props.itemHref]);
+const imageContextMenu: NavContextMenuPatchCallback = (children, props: unknown) => {
+    const source = firstUploadableUrl(extractPickerCandidates(props));
     if (!source) return;
 
     const group = findGroupChildrenByChildId(["save-image", "copy-native-link"], children) ?? children;

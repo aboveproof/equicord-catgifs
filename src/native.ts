@@ -24,7 +24,11 @@ const MAX_REDIRECTS = 3;
 const REQUEST_TIMEOUT = 30_000;
 const apiEndpoint = RendererSettings.store.plugins?.CatGIFs?.apiEndpoint ?? DEFAULT_ENDPOINT;
 const endpoint = apiBase(apiEndpoint) ?? new URL(DEFAULT_ENDPOINT);
-const blockedAddresses = new BlockList();
+
+// IPv4 addresses also match IPv4-mapped IPv6 subnets in Node's BlockList.
+// Keep the lists separate so blocking ::ffff:0:0/96 does not block all IPv4 hosts.
+const blockedIpv4Addresses = new BlockList();
+const blockedIpv6Addresses = new BlockList();
 
 CspPolicies["catgifs.marni.cc"] = ImageSrc;
 CspPolicies[endpoint.host] = ImageSrc;
@@ -49,7 +53,7 @@ for (const [network, prefix] of [
     ["240.0.0.0", 4],
     ["255.255.255.255", 32]
 ] as const) {
-    blockedAddresses.addSubnet(network, prefix, "ipv4");
+    blockedIpv4Addresses.addSubnet(network, prefix, "ipv4");
 }
 
 for (const [network, prefix] of [
@@ -67,14 +71,16 @@ for (const [network, prefix] of [
     ["fe80::", 10],
     ["ff00::", 8]
 ] as const) {
-    blockedAddresses.addSubnet(network, prefix, "ipv6");
+    blockedIpv6Addresses.addSubnet(network, prefix, "ipv6");
 }
 
 class MediaDownloadError extends Error {}
 
 function isBlockedAddress(address: string, family: number): boolean {
     const normalized = address.replace(/^\[|\]$/g, "").toLowerCase();
-    return blockedAddresses.check(normalized, family === 4 ? "ipv4" : "ipv6");
+    return family === 4
+        ? blockedIpv4Addresses.check(normalized, "ipv4")
+        : blockedIpv6Addresses.check(normalized, "ipv6");
 }
 
 function parseMediaUrl(value: unknown): URL {
@@ -124,17 +130,15 @@ const safeDnsLookup: LookupFunction = (hostname, options, callback) => {
 
     lookup(cleanHost, { all: true, verbatim: true })
         .then(addresses => {
-            if (
-                addresses.length === 0 ||
-                addresses.some(({ address, family }) => isBlockedAddress(address, family))
-            ) {
+            const publicAddresses = addresses.filter(({ address, family }) => !isBlockedAddress(address, family));
+            if (publicAddresses.length === 0) {
                 callback(new MediaDownloadError("Private network media links cannot be uploaded."), "", 4);
                 return;
             }
             if (options.all) {
-                callback(null, addresses);
+                callback(null, publicAddresses);
             } else {
-                callback(null, addresses[0].address, addresses[0].family);
+                callback(null, publicAddresses[0].address, publicAddresses[0].family);
             }
         })
         .catch(() => {
@@ -159,7 +163,7 @@ function requestOnce(url: URL, deadline: number): Promise<IncomingMessage> {
                 headers: {
                     Accept: "image/gif,image/*,*/*;q=0.8",
                     "Accept-Encoding": "identity",
-                    "User-Agent": "Mozilla/5.0 (compatible; CatGIFs/1.0)"
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                 }
             },
             res => resolve(res)
@@ -253,7 +257,14 @@ async function fetchFollowingRedirects(initialUrl: URL, deadline: number): Promi
 
 function isGifPageHost(hostname: string): boolean {
     const host = hostname.toLowerCase();
-    return host === "tenor.com" || host === "www.tenor.com" || host === "giphy.com" || host === "www.giphy.com";
+    return (
+        host === "tenor.com" ||
+        host === "www.tenor.com" ||
+        host === "giphy.com" ||
+        host === "www.giphy.com" ||
+        host === "klipy.com" ||
+        host === "www.klipy.com"
+    );
 }
 
 function extractGifFromHtml(html: string, baseUrl: URL): URL | null {
