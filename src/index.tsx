@@ -417,11 +417,11 @@ export default definePlugin({
             group: true,
             replacement: [
                 {
-                    match: /(children:\[.{0,300}?,)(?=\i&&\i&&\(0,\i\.jsx\)\((\i),\{id:\i\.\i,"aria-controls":\i\.\i,"aria-selected":(\i)===\i\.\i\.SOUNDBOARD)/,
+                    match: /(children:\[.{0,300}?,)(?=(?:!?\i&&){1,4}\(0,\i\.jsx\)\((\i),\{[^}]{0,80}?"aria-selected":(\i)===\i\.\i\.SOUNDBOARD)/,
                     replace: "$1$self.renderCatTab($2,$3),"
                 },
                 {
-                    match: /(\i)===\i\.\i\.GIF&&\i\?\(0,\i\.jsx\)\(\i(?:\.\i)?,\{(?=[^}]{0,150}onSelectGIF:(\i))[^}]{0,150}\}\):null,/,
+                    match: /(\i)===\i\.\i\.GIF(?:&&!?\i){0,3}\?\(0,\i\.jsx\)\(\i(?:\.\i)?,\{(?=[^}]{0,150}onSelectGIF:(\i))[^}]{0,150}\}\):null,/,
                     replace: '$&$1==="catgifs"?$self.renderCatGIFsPicker($2):null,'
                 }
             ]

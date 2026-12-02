@@ -7,7 +7,6 @@
 import * as DataStore from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
 import { Button } from "@components/Button";
-import { Paragraph } from "@components/Paragraph";
 import { classNameFactory } from "@utils/css";
 import { copyWithToast } from "@utils/discord";
 import { sleep } from "@utils/misc";
@@ -284,11 +283,11 @@ export function ConnectionSettings() {
 
     return (
         <div className={cl("connection-setting")}>
-            <Paragraph>
+            <p className={cl("connection-text")}>
                 {connected
                     ? "This client is connected to CatGIFs."
                     : "Connect this client to upload GIFs from Discord. Approve it in your browser with no API key required."}
-            </Paragraph>
+            </p>
             <div className={cl("connection-actions")}>
                 {connected ? (
                     <>
@@ -338,14 +337,14 @@ export function ConnectionSettings() {
                 )}
             </div>
             {connected && (
-                <Paragraph>
+                <p className={cl("connection-text")}>
                     To revoke this credential, disconnect this device on the CatGIFs settings page. Removing the local token only disconnects this client.
-                </Paragraph>
+                </p>
             )}
             {message && (
-                <Paragraph role="status" className={cl("connection-message")}>
+                <p role="status" className={cl("connection-message")}>
                     {message}
-                </Paragraph>
+                </p>
             )}
         </div>
     );

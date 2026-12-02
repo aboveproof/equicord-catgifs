@@ -8,12 +8,13 @@ import { Button } from "@components/Button";
 import { classNameFactory } from "@utils/css";
 import { copyWithToast, insertTextIntoChatInputBox } from "@utils/discord";
 import { classes } from "@utils/misc";
-import { findComponentByCodeLazy, findCssClassesLazy } from "@webpack";
+import { findComponentByCode, findCssClassesLazy, proxyLazyWebpack } from "@webpack";
 import {
     ContextMenuApi,
     ExpressionPickerStore,
     Menu,
     React,
+    TextInput,
     useCallback,
     useEffect,
     useLayoutEffect,
@@ -65,7 +66,21 @@ interface PositionedGif {
     height: number;
 }
 
-const ManaSearchBar = findComponentByCodeLazy<ManaSearchBarProps>(".MagnifyingGlassIcon,onClear");
+const SearchBar = proxyLazyWebpack<React.ComponentType<ManaSearchBarProps>>(() => {
+    const mana = findComponentByCode(".MagnifyingGlassIcon,onClear") as React.ComponentType<ManaSearchBarProps> | undefined;
+    if (mana) return mana;
+
+    return function FallbackSearchBar({ autoFocus, placeholder, query, onChange }: ManaSearchBarProps) {
+        return (
+            <TextInput
+                autoFocus={autoFocus}
+                placeholder={placeholder}
+                value={query ?? ""}
+                onChange={onChange}
+            />
+        );
+    };
+});
 
 function gifName(url: string): string {
     try {
@@ -219,7 +234,7 @@ export function CatGIFsPicker({ onSelectGIF }: { onSelectGIF: (item: { url: stri
     return (
         <div id="catgifs-picker-tab-panel" role="tabpanel" aria-labelledby="catgifs-picker-tab" className={cl("picker")}>
             <div className={cl("picker-header")}>
-                <ManaSearchBar
+                <SearchBar
                     autoFocus
                     placeholder="Search CatGIFs"
                     query={query}

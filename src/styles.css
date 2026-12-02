@@ -64,6 +64,11 @@
     gap: 8px;
 }
 
+.vc-catgifs-connection-text {
+    margin: 0;
+    color: var(--text-default, var(--text-normal));
+}
+
 .vc-catgifs-connection-actions {
     display: flex;
     flex-wrap: wrap;
@@ -71,5 +76,6 @@
 }
 
 .vc-catgifs-connection-message {
+    margin: 0;
     color: var(--text-muted);
 }
