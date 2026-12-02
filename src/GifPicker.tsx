@@ -24,7 +24,7 @@ import {
 import type { ReactNode } from "react";
 
 import { apiBase, normalizeGifUrl } from "./api";
-import { settings } from "./ConnectionSettings";
+import { requestCatGifsJson, settings } from "./ConnectionSettings";
 
 const RESULT_WIDTH = 195;
 const RESULT_GAP = 12;
@@ -50,6 +50,12 @@ interface ManaSearchBarProps {
     onClear?: () => void;
 }
 
+interface GifEntry {
+    url: string;
+    label: string;
+    searchText: string;
+}
+
 interface PositionedGif {
     url: string;
     label: string;
@@ -65,7 +71,7 @@ function gifName(url: string): string {
     try {
         const segment = new URL(url).pathname.split("/").pop() ?? "";
         return decodeURIComponent(segment)
-            .replace(/\.gif$/i, "")
+            .replace(/\.(?:gif|webp|png|jpe?g|avif)$/i, "")
             .replaceAll(/[-_]+/g, " ")
             .trim() || "Cat GIF";
     } catch {
@@ -78,7 +84,7 @@ export function CatGIFsPicker({ onSelectGIF }: { onSelectGIF: (item: { url: stri
     const query = ExpressionPickerStore.useExpressionPickerStore(store => store.searchQuery) ?? "";
     const activeViewType = ExpressionPickerStore.useExpressionPickerStore(store => store.activeViewType);
     const activeChannelId = ExpressionPickerStore.useExpressionPickerStore(store => store.activeChannelId);
-    const [gifs, setGifs] = useState<string[]>([]);
+    const [gifs, setGifs] = useState<GifEntry[]>([]);
     const [brokenUrls, setBrokenUrls] = useState<Record<string, true>>({});
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
@@ -102,14 +108,14 @@ export function CatGIFsPicker({ onSelectGIF }: { onSelectGIF: (item: { url: stri
         const controller = new AbortController();
         setError(null);
 
-        fetch(new URL("/api/gifs", endpoint), {
-            credentials: "omit",
-            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
-        })
-            .then(async response => {
-                if (!response.ok) throw new Error("The CatGIFs API returned an error.");
+        requestCatGifsJson(endpoint, "/api/gifs", "GET", undefined, controller.signal)
+            .then(response => {
+                if (controller.signal.aborted) return;
+                if (!response.ok) {
+                    throw new Error(response.error ?? "The CatGIFs API returned an error.");
+                }
 
-                const payload: unknown = await response.json();
+                const payload = response.data;
                 const list = Array.isArray(payload)
                     ? payload
                     : typeof payload === "object" && payload !== null && "gifs" in payload && Array.isArray(payload.gifs)
@@ -117,14 +123,18 @@ export function CatGIFsPicker({ onSelectGIF }: { onSelectGIF: (item: { url: stri
                         : null;
                 if (!list) throw new Error("The CatGIFs API did not return a GIF list.");
 
-                setGifs([
-                    ...new Set(
-                        list.map(value => normalizeGifUrl(value, endpoint)).filter((url): url is string => url !== null)
-                    )
-                ]);
+                const unique = [...new Set(
+                    list.map(value => normalizeGifUrl(value, endpoint)).filter((url): url is string => url !== null)
+                )];
+                setGifs(unique.map(url => {
+                    const label = gifName(url);
+                    return { url, label, searchText: label.toLowerCase() };
+                }));
             })
-            .catch(() => {
-                if (!controller.signal.aborted) setError("Could not load GIFs from this endpoint.");
+            .catch(err => {
+                if (!controller.signal.aborted) {
+                    setError(err instanceof Error ? err.message : "Could not load GIFs from this endpoint.");
+                }
             })
             .finally(() => {
                 if (!controller.signal.aborted) setLoading(false);
@@ -135,9 +145,9 @@ export function CatGIFsPicker({ onSelectGIF }: { onSelectGIF: (item: { url: stri
 
     const visibleGifs = useMemo(() => {
         const search = query.trim().toLowerCase();
-        return gifs.filter(url => {
-            if (brokenUrls[url]) return false;
-            return search ? gifName(url).toLowerCase().includes(search) : true;
+        return gifs.filter(entry => {
+            if (brokenUrls[entry.url]) return false;
+            return search ? entry.searchText.includes(search) : true;
         });
     }, [brokenUrls, gifs, query]);
 
@@ -166,7 +176,7 @@ export function CatGIFsPicker({ onSelectGIF }: { onSelectGIF: (item: { url: stri
         const columnHeights = Array.from({ length: columnCount }, () => 0);
         const items: PositionedGif[] = [];
 
-        for (const url of visibleGifs) {
+        for (const { url, label } of visibleGifs) {
             let shortestColumn = 0;
             for (let index = 1; index < columnCount; index++) {
                 if (columnHeights[index] < columnHeights[shortestColumn]) shortestColumn = index;
@@ -176,7 +186,7 @@ export function CatGIFsPicker({ onSelectGIF }: { onSelectGIF: (item: { url: stri
             const height = columnWidth / ratio;
             items.push({
                 url,
-                label: gifName(url),
+                label,
                 left: shortestColumn * (columnWidth + RESULT_GAP),
                 top: columnHeights[shortestColumn],
                 width: columnWidth,

@@ -15,13 +15,14 @@ import { CspPolicies, ImageSrc } from "@main/csp";
 import { RendererSettings } from "@main/settings";
 import type { IpcMainInvokeEvent } from "electron";
 
-import { apiBase, detectImageMime, resolveGifSourceUrl } from "./api";
+import { apiBase, detectMediaMime, formatHttpFailure, resolveGifSourceUrl } from "./api";
 
 const DEFAULT_ENDPOINT = "https://catgifs.marni.cc";
 const MAX_MEDIA_BYTES = 24 * 1024 * 1024;
 const MAX_HTML_BYTES = 64 * 1024;
 const MAX_REDIRECTS = 3;
 const REQUEST_TIMEOUT = 30_000;
+const ALLOWED_API_PATHS = new Set(["/api/gifs", "/api/equicord/device", "/api/equicord/token"]);
 const apiEndpoint = RendererSettings.store.plugins?.CatGIFs?.apiEndpoint ?? DEFAULT_ENDPOINT;
 const endpoint = apiBase(apiEndpoint) ?? new URL(DEFAULT_ENDPOINT);
 
@@ -85,7 +86,7 @@ function isBlockedAddress(address: string, family: number): boolean {
 
 function parseMediaUrl(value: unknown): URL {
     if (typeof value !== "string" || value.length > 8192) {
-        throw new MediaDownloadError("This image URL is not supported.");
+        throw new MediaDownloadError("This media URL is not supported.");
     }
 
     const resolved = resolveGifSourceUrl(value);
@@ -161,7 +162,7 @@ function requestOnce(url: URL, deadline: number): Promise<IncomingMessage> {
                 lookup: safeDnsLookup,
                 timeout: remaining,
                 headers: {
-                    Accept: "image/gif,image/*,*/*;q=0.8",
+                    Accept: "image/gif,image/*,video/mp4,video/webm,*/*;q=0.8",
                     "Accept-Encoding": "identity",
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                 }
@@ -173,7 +174,7 @@ function requestOnce(url: URL, deadline: number): Promise<IncomingMessage> {
             req.destroy(new MediaDownloadError("Timed out while downloading media."));
         });
         req.on("error", err => {
-            reject(err instanceof MediaDownloadError ? err : new MediaDownloadError("Could not download this image."));
+            reject(err instanceof MediaDownloadError ? err : new MediaDownloadError("Could not download this media."));
         });
         req.end();
     });
@@ -230,7 +231,7 @@ async function readStreamBytes(res: IncomingMessage, maxBytes: number, limitMess
         stream.on("error", err => {
             cleanup();
             res.destroy();
-            reject(err instanceof MediaDownloadError ? err : new MediaDownloadError("Could not download this image."));
+            reject(err instanceof MediaDownloadError ? err : new MediaDownloadError("Could not download this media."));
         });
     });
 }
@@ -270,13 +271,13 @@ function isGifPageHost(hostname: string): boolean {
 function extractGifFromHtml(html: string, baseUrl: URL): URL | null {
     const metaTags = html.match(/<meta\b[^>]{1,500}>/gi) ?? [];
     for (const tag of metaTags) {
-        if (!/(?:property|name)=["'](?:og:image|twitter:image)["']/i.test(tag)) continue;
+        if (!/(?:property|name)=["'](?:og:image|twitter:image|og:video)["']/i.test(tag)) continue;
         const contentMatch = tag.match(/content=["']([^"']+)["']/i);
         if (!contentMatch) continue;
         const decoded = contentMatch[1].replaceAll("&amp;", "&");
         try {
             const candidate = parseMediaUrl(new URL(decoded, baseUrl).href);
-            if (/\.gif$/i.test(candidate.pathname)) return candidate;
+            if (/\.(?:gif|webp|mp4|webm)$/i.test(candidate.pathname)) return candidate;
         } catch {
             continue;
         }
@@ -298,6 +299,10 @@ function getFileName(url: URL, contentType: string): string {
     return decoded;
 }
 
+function isAllowedDownloadedMime(mime: string): boolean {
+    return mime.startsWith("image/") || mime === "video/mp4" || mime === "video/webm";
+}
+
 export async function downloadGifMedia(_: IpcMainInvokeEvent, source: unknown) {
     const deadline = Date.now() + REQUEST_TIMEOUT;
     try {
@@ -316,7 +321,7 @@ export async function downloadGifMedia(_: IpcMainInvokeEvent, source: unknown) {
 
         let headerType = res.headers["content-type"]?.split(";")[0].trim().toLowerCase() || "application/octet-stream";
         if (headerType === "text/html" && isGifPageHost(url.hostname)) {
-            const htmlBytes = await readStreamBytes(res, MAX_HTML_BYTES, "The selected link did not return an image.", deadline);
+            const htmlBytes = await readStreamBytes(res, MAX_HTML_BYTES, "The selected link did not return media.", deadline);
             const html = new TextDecoder().decode(htmlBytes);
             const extractedUrl = extractGifFromHtml(html, url);
             if (!extractedUrl) {
@@ -331,9 +336,9 @@ export async function downloadGifMedia(_: IpcMainInvokeEvent, source: unknown) {
             headerType = res.headers["content-type"]?.split(";")[0].trim().toLowerCase() || "application/octet-stream";
         }
 
-        if (headerType !== "application/octet-stream" && !headerType.startsWith("image/")) {
+        if (headerType !== "application/octet-stream" && !isAllowedDownloadedMime(headerType)) {
             res.destroy();
-            throw new MediaDownloadError("The selected link did not return an image.");
+            throw new MediaDownloadError("The selected link did not return a supported GIF or image.");
         }
 
         const bytes = await readStreamBytes(res, MAX_MEDIA_BYTES, "This file is over the 24 MiB upload limit.", deadline);
@@ -341,10 +346,10 @@ export async function downloadGifMedia(_: IpcMainInvokeEvent, source: unknown) {
             throw new MediaDownloadError("The media host returned an empty response.");
         }
 
-        const sniffedType = detectImageMime(bytes);
-        const contentType = sniffedType ?? (headerType.startsWith("image/") ? headerType : null);
+        const sniffedType = detectMediaMime(bytes);
+        const contentType = sniffedType ?? (isAllowedDownloadedMime(headerType) ? headerType : null);
         if (!contentType) {
-            throw new MediaDownloadError("The selected link did not return a valid image.");
+            throw new MediaDownloadError("The selected link did not return a valid GIF or image.");
         }
 
         return {
@@ -356,7 +361,101 @@ export async function downloadGifMedia(_: IpcMainInvokeEvent, source: unknown) {
     } catch (error) {
         return {
             success: false as const,
-            error: error instanceof MediaDownloadError ? error.message : "Could not download this image."
+            error: error instanceof MediaDownloadError ? error.message : "Could not download this media."
         };
+    }
+}
+
+export async function uploadGifBytes(
+    _: IpcMainInvokeEvent,
+    endpointValue: unknown,
+    token: unknown,
+    bytes: unknown,
+    fileName: unknown,
+    contentType: unknown
+) {
+    try {
+        if (typeof endpointValue !== "string") {
+            return { ok: false as const, status: 0, error: "Invalid API Base URL." };
+        }
+        const base = apiBase(endpointValue);
+        if (!base) {
+            return { ok: false as const, status: 0, error: "Set API Base URL to catgifs.marni.cc or a localhost address first." };
+        }
+        if (typeof token !== "string" || token.length === 0 || token.length > 1024) {
+            return { ok: false as const, status: 401, error: "Connect CatGIFs in plugin settings first." };
+        }
+        if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > MAX_MEDIA_BYTES) {
+            return { ok: false as const, status: 0, error: "Invalid GIF file payload." };
+        }
+        const safeName = typeof fileName === "string"
+            ? fileName.replaceAll(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "discord-gif.gif"
+            : "discord-gif.gif";
+        const safeMime = typeof contentType === "string" && contentType.startsWith("image/")
+            ? contentType
+            : "image/gif";
+
+        const form = new FormData();
+        form.append("file", new File([new Uint8Array(bytes)], safeName, { type: safeMime }));
+
+        const response = await fetch(new URL("/api/equicord/uploads", base), {
+            method: "POST",
+            headers: { Authorization: `Bearer ${token}` },
+            body: form,
+            redirect: "error",
+            signal: AbortSignal.timeout(REQUEST_TIMEOUT)
+        });
+        const payload: unknown = await response.json().catch(() => null);
+        if (!response.ok) {
+            const apiErr = typeof payload === "object" && payload !== null && "error" in payload && typeof payload.error === "string"
+                ? payload.error
+                : formatHttpFailure(response.status, `CatGIFs could not accept this GIF (HTTP ${response.status}).`);
+            return { ok: false as const, status: response.status, error: apiErr };
+        }
+        return { ok: true as const, status: response.status };
+    } catch {
+        return { ok: false as const, status: 0, error: "Could not reach the CatGIFs server." };
+    }
+}
+
+export async function requestCatGifsApi(
+    _: IpcMainInvokeEvent,
+    endpointValue: unknown,
+    path: unknown,
+    method: unknown,
+    bodyJson?: unknown
+) {
+    try {
+        if (typeof endpointValue !== "string" || typeof path !== "string" || !ALLOWED_API_PATHS.has(path)) {
+            return { ok: false as const, status: 0, data: null, error: "Unsupported CatGIFs API request." };
+        }
+        const base = apiBase(endpointValue);
+        if (!base) {
+            return { ok: false as const, status: 0, data: null, error: "Set API Base URL to catgifs.marni.cc or a localhost address." };
+        }
+        const safeMethod = method === "POST" ? "POST" : "GET";
+        const headers: Record<string, string> = { Accept: "application/json" };
+        let body: string | undefined;
+        if (safeMethod === "POST") {
+            headers["Content-Type"] = "application/json";
+            body = typeof bodyJson === "string" && bodyJson.length <= 4096 ? bodyJson : "{}";
+        }
+
+        const response = await fetch(new URL(path, base), {
+            method: safeMethod,
+            headers,
+            body,
+            redirect: "error",
+            signal: AbortSignal.timeout(15_000)
+        });
+        const data: unknown = await response.json().catch(() => null);
+        return {
+            ok: response.ok,
+            status: response.status,
+            data,
+            error: response.ok ? null : formatHttpFailure(response.status, `The CatGIFs API returned HTTP ${response.status}.`)
+        };
+    } catch {
+        return { ok: false as const, status: 0, data: null, error: "Could not reach the CatGIFs server." };
     }
 }

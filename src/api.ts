@@ -9,8 +9,8 @@ const LEGACY_UPLOAD_TOKEN_KEY = "catgifs-upload-token";
 
 const DISCORD_EXTERNAL_PROXY_RE = /^https:\/\/images-ext-\d+\.discordapp\.net\/external\/[^/]+\/(https?)\/(.+)$/i;
 const DISCORD_HOST_RE = /(?:^|\.)discord(?:app)?\.(?:com|net)$/i;
-const MEDIA_EXT_RE = /\.(?:gif|webp|png|jpe?g|avif)(?:[?#]|$)/i;
-const GIF_URL_IN_TEXT_RE = /https?:\/\/(?:[^\s<>()"']+\.gif(?:\?[^\s<>()"']*)?|(?:www\.)?(?:tenor\.com\/view|giphy\.com\/gifs)\/[^\s<>()"']+)/i;
+const PICKER_IMAGE_EXT_RE = /\.(?:gif|webp|png|jpe?g|avif)$/i;
+const GIF_URL_IN_TEXT_RE = /https?:\/\/(?:[^\s<>()"']+\.(?:gif|webp|mp4|webm)(?:\?[^\s<>()"']*)?|(?:www\.)?(?:tenor\.com\/view|giphy\.com\/gifs|klipy\.com\/gifs)\/[^\s<>()"']+)/i;
 
 export function getEndpoint(value: string): URL | null {
     const trimmed = value.trim();
@@ -49,14 +49,14 @@ export function normalizeGifUrl(value: unknown, endpoint: URL): string | null {
     try {
         const url = new URL(raw, endpoint);
         if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) return null;
-        if (url.origin !== endpoint.origin || !/\.gif$/i.test(url.pathname)) return null;
+        if (url.origin !== endpoint.origin || !PICKER_IMAGE_EXT_RE.test(url.pathname)) return null;
         return url.href;
     } catch {
         return null;
     }
 }
 
-export function detectImageMime(bytes: Uint8Array): string | null {
+export function detectMediaMime(bytes: Uint8Array): string | null {
     if (
         bytes.byteLength >= 6 &&
         bytes[0] === 0x47 &&
@@ -93,6 +93,26 @@ export function detectImageMime(bytes: Uint8Array): string | null {
     if (bytes.byteLength >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) {
         return "image/jpeg";
     }
+    if (
+        bytes.byteLength >= 12 &&
+        bytes[4] === 0x66 &&
+        bytes[5] === 0x74 &&
+        bytes[6] === 0x79 &&
+        bytes[7] === 0x70
+    ) {
+        const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+        if (brand === "avif" || brand === "avis") return "image/avif";
+        return "video/mp4";
+    }
+    if (
+        bytes.byteLength >= 4 &&
+        bytes[0] === 0x1A &&
+        bytes[1] === 0x45 &&
+        bytes[2] === 0xDF &&
+        bytes[3] === 0xA3
+    ) {
+        return "video/webm";
+    }
     return null;
 }
 
@@ -108,7 +128,13 @@ export function resolveGifSourceUrl(rawUrl: string): string | null {
 
     const proxyMatch = parsed.href.match(DISCORD_EXTERNAL_PROXY_RE);
     if (proxyMatch) {
-        const unwrapped = `${proxyMatch[1].toLowerCase()}://${proxyMatch[2]}`;
+        let rest = proxyMatch[2];
+        try {
+            if (rest.includes("%")) rest = decodeURIComponent(rest);
+        } catch {
+            // keep raw rest if percent sequence is literal
+        }
+        const unwrapped = `${proxyMatch[1].toLowerCase()}://${rest}`;
         if (URL.canParse(unwrapped)) {
             parsed = new URL(unwrapped);
         }
@@ -118,13 +144,14 @@ export function resolveGifSourceUrl(rawUrl: string): string | null {
 
     if (DISCORD_HOST_RE.test(host)) {
         if (/^\/(?:emojis|stickers)\//i.test(parsed.pathname)) return null;
-        if (/\.gif$/i.test(parsed.pathname)) {
-            parsed.searchParams.delete("format");
-            parsed.searchParams.delete("animated");
-            parsed.searchParams.delete("width");
-            parsed.searchParams.delete("height");
-            parsed.searchParams.delete("quality");
+        if (host === "media.discordapp.net" && /^\/attachments\//i.test(parsed.pathname)) {
+            parsed.hostname = "cdn.discordapp.com";
         }
+        parsed.searchParams.delete("format");
+        parsed.searchParams.delete("animated");
+        parsed.searchParams.delete("width");
+        parsed.searchParams.delete("height");
+        parsed.searchParams.delete("quality");
         return parsed.href;
     }
 
@@ -158,8 +185,16 @@ export function resolveGifSourceUrl(rawUrl: string): string | null {
         return parsed.href;
     }
 
+    if (host === "i.imgur.com" && /\.(?:gifv|mp4)$/i.test(parsed.pathname)) {
+        parsed.pathname = parsed.pathname.replace(/\.(?:gifv|mp4)$/i, ".gif");
+        return parsed.href;
+    }
+
     return parsed.href;
 }
+
+const MEDIA_EXT_RE = /\.(?:gif|gifv|webp|png|jpe?g|avif|apng|mp4|webm)(?:[?#]|$)/i;
+const KNOWN_MEDIA_HOST_RE = /^(?:cdn\.discordapp\.com|media\.discordapp\.net|images-ext-\d+\.discordapp\.net|media\d*\.tenor\.com|c\.tenor\.com|i\.giphy\.com|media\d*\.giphy\.com|static\.klipy\.com|i\.imgur\.com|files\.catbox\.moe)$/i;
 
 export function isUploadableMediaUrl(rawUrl: string): boolean {
     const resolved = resolveGifSourceUrl(rawUrl);
@@ -167,19 +202,11 @@ export function isUploadableMediaUrl(rawUrl: string): boolean {
 
     const url = new URL(resolved);
     const host = url.hostname.toLowerCase();
-    if (MEDIA_EXT_RE.test(url.pathname)) return true;
-    if (
-        (host === "tenor.com" || host === "www.tenor.com") &&
-        url.pathname.startsWith("/view/")
-    ) {
-        return true;
-    }
-    if (
-        (host === "giphy.com" || host === "www.giphy.com") &&
-        url.pathname.startsWith("/gifs/")
-    ) {
-        return true;
-    }
+    if (host === "discord.com" || host.endsWith(".discord.com")) return false;
+    if (MEDIA_EXT_RE.test(url.pathname) || KNOWN_MEDIA_HOST_RE.test(host)) return true;
+    if ((host === "tenor.com" || host === "www.tenor.com") && url.pathname.startsWith("/view/")) return true;
+    if ((host === "giphy.com" || host === "www.giphy.com") && url.pathname.startsWith("/gifs/")) return true;
+    if ((host === "klipy.com" || host === "www.klipy.com") && url.pathname.startsWith("/gifs/")) return true;
     return false;
 }
 
@@ -187,4 +214,11 @@ export function findGifUrlInText(content: string | undefined): string | null {
     if (!content) return null;
     const match = content.match(GIF_URL_IN_TEXT_RE);
     return match ? resolveGifSourceUrl(match[0]) : null;
+}
+
+export function formatHttpFailure(status: number, fallback: string): string {
+    if (status === 530 || status === 502 || status === 503 || status === 504) {
+        return `CatGIFs server is temporarily unreachable (HTTP ${status}). Try again in a moment.`;
+    }
+    return fallback;
 }

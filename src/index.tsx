@@ -15,12 +15,14 @@ import type { ComponentType } from "react";
 import {
     apiBase,
     findGifUrlInText,
+    formatHttpFailure,
     isUploadableMediaUrl,
     resolveGifSourceUrl
 } from "./api";
 import { clearStoredUploadToken, getStoredUploadToken, settings } from "./ConnectionSettings";
 import { CatGIFsPicker, type ExpressionPickerTabProps } from "./GifPicker";
 import managedStyle from "./styles.css?managed";
+import { convertVideoBytesToGif } from "./videoToGif";
 import { downloadWebMedia } from "./web";
 
 const CATGIFS_VIEW = "catgifs";
@@ -78,6 +80,26 @@ interface MessageContextProps {
     message?: ContextMessage;
 }
 
+function CatIcon({ className }: { className?: string }) {
+    return (
+        <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="currentColor"
+            className={className}
+            aria-hidden="true"
+        >
+            <path
+                fillRule="evenodd"
+                clipRule="evenodd"
+                d="M12 3c-1.15 0-2.24.22-3.22.62L5.3 1.3a1 1 0 0 0-1.55.83v6.22A8.96 8.96 0 0 0 3 12c0 4.97 4.03 9 9 9s9-4.03 9-9c0-1.29-.27-2.52-.75-3.65V2.13a1 1 0 0 0-1.55-.83l-3.48 2.32A8.96 8.96 0 0 0 12 3Zm-3.25 8a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Zm6.5 0a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5Zm-3.25 3.25c.69 0 1.25.45 1.25 1 0 .41-.31.77-.75.92v.58a.5.5 0 0 1-1 0v-.58c-.44-.15-.75-.51-.75-.92 0-.55.56-1 1.25-1Z"
+            />
+        </svg>
+    );
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null;
 }
@@ -106,6 +128,42 @@ function notifyUpload(message: string, type: "success" | "failure" | "info") {
     } catch (error) {
         logger.error("Could not show upload notification:", error);
     }
+}
+
+async function submitGifToServer(
+    base: URL,
+    token: string,
+    bytes: Uint8Array,
+    fileName: string,
+    contentType: string
+): Promise<{ ok: boolean; status: number; error?: string }> {
+    if (Native?.uploadGifBytes) {
+        return Native.uploadGifBytes(base.origin, token, bytes, fileName, contentType);
+    }
+
+    const form = new FormData();
+    form.append("file", new File([new Uint8Array(bytes)], fileName, { type: contentType }));
+
+    const response = await fetch(new URL("/api/equicord/uploads", base), {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+        credentials: "omit",
+        redirect: "error",
+        signal: AbortSignal.timeout(30_000)
+    });
+    const payload: unknown = await response.json().catch(() => ({}));
+    const result: Record<string, unknown> = isRecord(payload) ? payload : {};
+    if (!response.ok) {
+        return {
+            ok: false,
+            status: response.status,
+            error: typeof result.error === "string"
+                ? result.error
+                : formatHttpFailure(response.status, "CatGIFs could not accept this GIF.")
+        };
+    }
+    return { ok: true, status: response.status };
 }
 
 async function uploadGif(urlValue: string) {
@@ -138,37 +196,33 @@ async function uploadGif(urlValue: string) {
             : await downloadWebMedia(new URL(resolved));
         if (!media.success) throw new Error(media.error);
 
+        let bytes: Uint8Array = new Uint8Array(media.bytes);
+        let { contentType } = media;
         let fileName = media.fileName.replaceAll(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "discord-gif.gif";
-        if (!/\.gif$/i.test(fileName) && media.contentType === "image/gif") {
+
+        if (contentType.startsWith("video/")) {
+            notifyUpload("Converting video to GIF…", "info");
+            bytes = await convertVideoBytesToGif(bytes, contentType);
+            contentType = "image/gif";
+            fileName = `${fileName.replace(/\.[a-z0-9]{1,6}$/i, "") || "discord-gif"}.gif`;
+        } else if (!/\.gif$/i.test(fileName) && contentType === "image/gif") {
             fileName += ".gif";
         }
 
-        const form = new FormData();
-        form.append("file", new File([new Uint8Array(media.bytes)], fileName, { type: media.contentType }));
-
-        const response = await fetch(new URL("/api/equicord/uploads", base), {
-            method: "POST",
-            headers: { Authorization: `Bearer ${token}` },
-            body: form,
-            credentials: "omit",
-            redirect: "error",
-            signal: AbortSignal.timeout(30_000)
-        });
-        const payload: unknown = await response.json().catch(() => ({}));
-        const result: Record<string, unknown> = isRecord(payload) ? payload : {};
-        if (!response.ok) {
+        const uploadResult = await submitGifToServer(base, token, bytes, fileName, contentType);
+        if (!uploadResult.ok) {
             logger.error("Upload API rejected the downloaded media", {
-                status: response.status,
-                error: result.error,
+                status: uploadResult.status,
+                error: uploadResult.error,
                 fileName,
-                bytes: media.bytes.byteLength,
-                contentType: media.contentType
+                bytes: bytes.byteLength,
+                contentType
             });
-            if (response.status === 401) {
+            if (uploadResult.status === 401) {
                 await clearStoredUploadToken(base);
                 notifyUpload("CatGIFs connection expired or was revoked. Reconnect in plugin settings.", "failure");
             } else {
-                notifyUpload(typeof result.error === "string" ? result.error : "CatGIFs could not accept this GIF.", "failure");
+                notifyUpload(uploadResult.error ?? "CatGIFs could not accept this GIF.", "failure");
             }
             return;
         }
@@ -187,6 +241,8 @@ function buildUploadMenuItem(source: string) {
             id="catgifs-upload-gif"
             key="catgifs-upload-gif"
             label="Upload to CatGIFs"
+            icon={CatIcon}
+            leadingAccessory={{ type: "icon", icon: CatIcon }}
             action={() => void uploadGif(source)}
         />
     );
@@ -222,7 +278,7 @@ function resolveAttachmentUrl(attachment: ContextMediaAttachment | undefined): s
     if (!attachment) return null;
     const raw = attachment.url ?? attachment.proxy_url;
     if (typeof raw !== "string") return null;
-    if (attachment.content_type?.startsWith("image/")) {
+    if (attachment.content_type?.startsWith("image/") || attachment.content_type?.startsWith("video/")) {
         return resolveGifSourceUrl(raw);
     }
     return isUploadableMediaUrl(raw) ? resolveGifSourceUrl(raw) : null;
@@ -239,11 +295,8 @@ function extractMessageMediaUrl(props: MessageContextProps | undefined): string 
                 ? props.mediaItem.proxyUrl
                 : null;
         if (mediaUrl) {
-            if (typeof props.mediaItem.contentType === "string" && props.mediaItem.contentType.startsWith("image/")) {
-                const resolved = resolveGifSourceUrl(mediaUrl);
-                if (resolved && !isSharePageUrl(resolved)) return resolved;
-            }
-            if (isUploadableMediaUrl(mediaUrl)) {
+            const ct = typeof props.mediaItem.contentType === "string" ? props.mediaItem.contentType : "";
+            if (ct.startsWith("image/") || ct.startsWith("video/") || isUploadableMediaUrl(mediaUrl)) {
                 const resolved = resolveGifSourceUrl(mediaUrl);
                 if (resolved && !isSharePageUrl(resolved)) return resolved;
             }
@@ -305,7 +358,7 @@ const imageContextMenu: NavContextMenuPatchCallback = (children, props: unknown)
     const source = firstUploadableUrl(extractPickerCandidates(props));
     if (!source) return;
 
-    const group = findGroupChildrenByChildId(["save-image", "copy-native-link"], children) ?? children;
+    const group = findGroupChildrenByChildId(["open-native-link", "copy-native-link"], children) ?? children;
     if (group.some(child => child?.props?.id === "catgifs-upload-gif")) return;
     group.push(buildUploadMenuItem(source));
 };
@@ -314,25 +367,9 @@ const messageContextMenu: NavContextMenuPatchCallback = (children, props: Messag
     const source = extractMessageMediaUrl(props);
     if (!source) return;
 
-    const group = findGroupChildrenByChildId(["save-image", "copy-native-link", "open-native-link", "copy-link"], children);
-    if (group) {
-        if (!group.some(child => child?.props?.id === "catgifs-upload-gif")) {
-            group.push(buildUploadMenuItem(source));
-        }
-        return;
-    }
-
-    if (children.some(child => child?.key === "catgifs-upload-group" || child?.props?.id === "catgifs-upload-gif")) return;
-    const menuGroup = (
-        <Menu.MenuGroup key="catgifs-upload-group">
-            {buildUploadMenuItem(source)}
-        </Menu.MenuGroup>
-    );
-    if (children.length > 0) {
-        children.splice(-1, 0, menuGroup);
-    } else {
-        children.push(menuGroup);
-    }
+    const group = findGroupChildrenByChildId(["open-native-link", "copy-native-link"], children) ?? children;
+    if (group.some(child => child?.props?.id === "catgifs-upload-gif")) return;
+    group.push(buildUploadMenuItem(source));
 };
 
 function CatGIFsTab({
@@ -384,8 +421,8 @@ export default definePlugin({
                     replace: "$&,$self.renderCatTab($1,$2)"
                 },
                 {
-                    match: /(?<=(\i)===\i\.\i\.GIF.{0,160}?onSelectGIF:(\i).{0,350}?)\.STICKER&&.{0,200}?\}\):null(?=,|])/,
-                    replace: "$&,$self.renderCatGIFsPicker($1,$2)"
+                    match: /(\i)===\i\.\i\.GIF&&\i\?\(0,\i\.jsx\)\(\i(?:\.\i)?,\{(?=[^}]{0,150}onSelectGIF:(\i))[^}]{0,150}\}\):null,/,
+                    replace: '$&$1==="catgifs"?$self.renderCatGIFsPicker($2):null,'
                 }
             ]
         }
@@ -395,8 +432,7 @@ export default definePlugin({
         return <SafeCatGIFsTab key="catgifs-picker-tab" Tab={Tab} activeView={activeView} />;
     },
 
-    renderCatGIFsPicker(activeView: string, onSelectGIF: (item: { url: string }) => void) {
-        if (activeView !== CATGIFS_VIEW) return null;
+    renderCatGIFsPicker(onSelectGIF: (item: { url: string }) => void) {
         return <SafeCatGIFsPicker onSelectGIF={onSelectGIF} />;
     }
 });

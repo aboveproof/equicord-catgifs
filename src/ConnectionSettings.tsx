@@ -11,15 +11,47 @@ import { Paragraph } from "@components/Paragraph";
 import { classNameFactory } from "@utils/css";
 import { copyWithToast } from "@utils/discord";
 import { sleep } from "@utils/misc";
-import { OptionType } from "@utils/types";
+import { OptionType, type PluginNative } from "@utils/types";
 import { React, useEffect, useRef, useState } from "@webpack/common";
 
-import { apiBase, legacyUploadTokenKey, uploadTokenKey } from "./api";
+import { apiBase, formatHttpFailure, legacyUploadTokenKey, uploadTokenKey } from "./api";
 
 const DEFAULT_ENDPOINT = "https://catgifs.marni.cc";
 const API_ENDPOINT_SETTING = ["apiEndpoint"] satisfies ("apiEndpoint")[];
 const REQUEST_TIMEOUT_MS = 15_000;
 const cl = classNameFactory("vc-catgifs-");
+const Native = VencordNative?.pluginHelpers?.CatGIFs as PluginNative<typeof import("./native")> | undefined;
+
+export async function requestCatGifsJson(
+    base: URL,
+    path: "/api/gifs" | "/api/equicord/device" | "/api/equicord/token",
+    method: "GET" | "POST",
+    body?: Record<string, unknown>,
+    signal?: AbortSignal
+): Promise<{ ok: boolean; status: number; data: unknown; error: string | null }> {
+    if (Native?.requestCatGifsApi) {
+        return Native.requestCatGifsApi(base.origin, path, method, body ? JSON.stringify(body) : undefined);
+    }
+
+    const combinedSignal = signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+        : AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    const response = await fetch(new URL(path, base), {
+        method,
+        headers: method === "POST" ? { "Content-Type": "application/json" } : undefined,
+        body: method === "POST" ? JSON.stringify(body ?? {}) : undefined,
+        credentials: "omit",
+        redirect: "error",
+        signal: combinedSignal
+    });
+    const data: unknown = await response.json().catch(() => null);
+    return {
+        ok: response.ok,
+        status: response.status,
+        data,
+        error: response.ok ? null : formatHttpFailure(response.status, `The CatGIFs API returned HTTP ${response.status}.`)
+    };
+}
 
 export async function getStoredUploadToken(base: URL): Promise<string | undefined> {
     const key = uploadTokenKey(base);
@@ -155,23 +187,22 @@ export function ConnectionSettings() {
         connectionAbort.current = controller;
 
         try {
-            const start = await fetch(new URL("/api/equicord/device", base), {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ device_name: "Discord client" }),
-                credentials: "omit",
-                redirect: "error",
-                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
-            });
+            const start = await requestCatGifsJson(
+                base,
+                "/api/equicord/device",
+                "POST",
+                { device_name: "Discord client" },
+                controller.signal
+            );
             if (!start.ok) {
                 throw new Error(
                     start.status === 429
                         ? "Too many connection attempts. Try again in a minute."
-                        : "Could not start the CatGIFs connection."
+                        : start.error ?? "Could not start the CatGIFs connection."
                 );
             }
 
-            const grant = readDeviceGrant(await start.json().catch(() => null));
+            const grant = readDeviceGrant(start.data);
             if (!grant) throw new Error("CatGIFs returned an invalid connection response.");
             if (!URL.canParse(grant.verification_uri_complete)) {
                 throw new Error("CatGIFs returned an invalid approval URL.");
@@ -191,16 +222,14 @@ export function ConnectionSettings() {
                 await sleep(interval);
                 if (controller.signal.aborted) return;
 
-                const response = await fetch(new URL("/api/equicord/token", base), {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ device_code: grant.device_code }),
-                    credentials: "omit",
-                    redirect: "error",
-                    signal: AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
-                });
-                const payload: unknown = await response.json().catch(() => null);
-                const result: Record<string, unknown> = isRecord(payload) ? payload : {};
+                const response = await requestCatGifsJson(
+                    base,
+                    "/api/equicord/token",
+                    "POST",
+                    { device_code: grant.device_code },
+                    controller.signal
+                );
+                const result: Record<string, unknown> = isRecord(response.data) ? response.data : {};
 
                 if (result.status === "authorized" && typeof result.access_token === "string" && result.access_token.length > 0) {
                     await DataStore.set(uploadTokenKey(base), result.access_token);
@@ -223,7 +252,11 @@ export function ConnectionSettings() {
                 if (result.status === "device_limit_reached") {
                     throw new Error("This account already has the maximum number of connected devices.");
                 }
-                throw new Error(typeof result.error === "string" ? result.error : "Could not finish connecting to CatGIFs.");
+                throw new Error(
+                    typeof result.error === "string"
+                        ? result.error
+                        : response.error ?? "Could not finish connecting to CatGIFs."
+                );
             }
             throw new Error("That connection code expired. Start again to get a new one.");
         } catch (error) {

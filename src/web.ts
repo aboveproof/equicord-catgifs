@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { detectImageMime } from "./api";
+import { detectMediaMime } from "./api";
 
 const MAX_MEDIA_BYTES = 24 * 1024 * 1024;
 const REQUEST_TIMEOUT = 30_000;
@@ -23,6 +23,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isExtensionMediaResult(value: unknown): value is ExtensionMediaResult {
     return isRecord(value) && typeof value.success === "boolean";
+}
+
+function isAllowedMime(mime: string): boolean {
+    return mime.startsWith("image/") || mime === "video/mp4" || mime === "video/webm";
 }
 
 function normalizeFileName(rawName: string, contentType: string): string {
@@ -48,7 +52,7 @@ function downloadExtensionMedia(source: URL) {
             clearTimeout(timeout);
             window.removeEventListener("message", handleMessage);
             if (!result.success || !result.data || !result.contentType || !result.fileName) {
-                resolve({ success: false, error: result.error || "The browser extension could not download this image." });
+                resolve({ success: false, error: result.error || "The browser extension could not download this media." });
                 return;
             }
 
@@ -56,7 +60,7 @@ function downloadExtensionMedia(source: URL) {
                 const binary = atob(result.data);
                 const bytes = new Uint8Array(binary.length);
                 for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-                const contentType = detectImageMime(bytes) ?? result.contentType;
+                const contentType = detectMediaMime(bytes) ?? result.contentType;
                 resolve({
                     success: true,
                     bytes,
@@ -64,7 +68,7 @@ function downloadExtensionMedia(source: URL) {
                     fileName: normalizeFileName(result.fileName, contentType)
                 });
             } catch {
-                resolve({ success: false, error: "The browser extension returned invalid image data." });
+                resolve({ success: false, error: "The browser extension returned invalid media data." });
             }
         };
         const handleMessage = (msgEvent: MessageEvent<unknown>) => {
@@ -79,7 +83,7 @@ function downloadExtensionMedia(source: URL) {
             finish(msgEvent.data.result);
         };
         const timeout = setTimeout(
-            () => finish({ success: false, error: "The browser extension timed out while downloading this image." }),
+            () => finish({ success: false, error: "The browser extension timed out while downloading this media." }),
             REQUEST_TIMEOUT + 5_000
         );
         window.addEventListener("message", handleMessage);
@@ -146,9 +150,9 @@ export async function downloadWebMedia(source: URL) {
         }
 
         const headerType = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() || "application/octet-stream";
-        if (headerType !== "application/octet-stream" && !headerType.startsWith("image/")) {
+        if (headerType !== "application/octet-stream" && !isAllowedMime(headerType)) {
             await response.body?.cancel();
-            throw new Error("The media host did not return an image.");
+            throw new Error("The media host did not return a supported GIF or image.");
         }
 
         const contentLength = Number(response.headers.get("content-length"));
@@ -192,10 +196,10 @@ export async function downloadWebMedia(source: URL) {
             throw new Error("The media host returned an empty response.");
         }
 
-        const sniffed = detectImageMime(bytes);
-        const contentType = sniffed ?? (headerType.startsWith("image/") ? headerType : null);
+        const sniffed = detectMediaMime(bytes);
+        const contentType = sniffed ?? (isAllowedMime(headerType) ? headerType : null);
         if (!contentType) {
-            throw new Error("The selected link did not return a valid image.");
+            throw new Error("The selected link did not return a valid GIF or image.");
         }
 
         const rawName = source.pathname.split("/").pop() || "discord-gif.gif";
@@ -217,7 +221,7 @@ export async function downloadWebMedia(source: URL) {
             error:
                 error instanceof Error && error.name !== "TypeError"
                     ? error.message
-                    : "The browser could not download this image. The image host may block cross-origin requests."
+                    : "The browser could not download this media. The host may block cross-origin requests."
         };
     }
 }
